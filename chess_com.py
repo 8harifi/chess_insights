@@ -168,12 +168,12 @@ def build_game(raw: dict, username: str) -> Optional[Game]:
 
 # ── Main loader ───────────────────────────────────────────────────────────────
 
-def load_games(username: str, played_as: str = "white", months: int = 3) -> list[Game]:
+def load_games(username: str, months: int = 3) -> list[Game]:
     """
     High-level entry point.
     Returns a list of fully parsed Game objects.
     """
-    print(f"Fetching games for '{username}' (last {months} month(s)) played as '{played_as}'…")
+    print(f"Fetching games for '{username}' (last {months} month(s))...")
     raw_games = fetch_games_raw(username, months)
 
     games = []
