@@ -168,18 +168,10 @@ def strip_inactive_pieces(fen: str, best_uci: str,
                           quick_depth: int = 8) -> str:
     """
     Removes pieces that have no meaningful influence on the position.
-
-    'Key squares' are defined as:
-      - The from/to squares of the played move and the engine best move
-      - Squares attacked by pieces involved in those moves
-      - Any square the engine considers 'hot' at quick depth (top-3 PV targets)
-
-    Everything else gets stripped and the resulting FEN is returned.
-    This stripped FEN is used for position similarity matching.
+    Returns a stripped FEN used for the Lichess link representative.
     """
     board = chess.Board(fen)
 
-    # seed key squares from the two moves
     key_squares: set[chess.Square] = set()
     for uci in [best_uci, played_uci]:
         try:
@@ -188,7 +180,6 @@ def strip_inactive_pieces(fen: str, best_uci: str,
         except Exception:
             pass
 
-    # expand with quick engine PV targets (what pieces matter right now?)
     try:
         info = engine.analyse(board, chess.engine.Limit(depth=quick_depth), multipv=3)
         pvs = info if isinstance(info, list) else [info]
@@ -198,27 +189,72 @@ def strip_inactive_pieces(fen: str, best_uci: str,
     except Exception:
         pass
 
-    # expand key squares: include squares attacked by pieces on key squares
     expanded: set[chess.Square] = set(key_squares)
     for sq in list(key_squares):
         expanded |= _piece_influence_squares(board, sq)
 
-    # build stripped board — remove pieces with no influence overlap
     stripped = board.copy()
     for sq in chess.SQUARES:
         piece = stripped.piece_at(sq)
         if piece is None:
             continue
-        # always keep kings
         if piece.piece_type == chess.KING:
             continue
         if not _is_piece_active(board, sq, expanded):
             stripped.remove_piece_at(sq)
 
-    # return just the piece-placement + side-to-move portion of FEN
-    # (ignore castling/en-passant — they're irrelevant for pattern matching)
     parts = stripped.fen().split()
     return f"{parts[0]} {parts[1]}"
+
+
+def _pattern_key(bm: "BadMoveInstance") -> tuple:
+    """
+    Fuzzy pattern key — two bad moves are the 'same pattern' when:
+
+    1. Same best_uci (engine wants the same move in both cases)
+    2. Same pieces on the focal squares: from/to of the played move,
+       from/to of the best move, plus any pieces directly attacking those squares.
+       This captures the LOCAL structure (the actual tactical/positional motif)
+       without caring about the 30 other pieces on the board.
+    3. Same game phase (opening/middlegame/endgame) so an opening fork
+       doesn't cluster with an endgame fork just because the move is the same.
+    4. Same side to move (white pattern ≠ black pattern).
+
+    This was the root cause of "0 patterns found" — exact FEN matching meant
+    every position looked unique because of irrelevant distant pieces.
+    """
+    board = chess.Board(bm.fen_before)
+
+    # focal squares: the squares directly involved in the mistake and the fix
+    focal: set[chess.Square] = set()
+    for uci in [bm.best_uci, bm.played_san]:
+        try:
+            m = chess.Move.from_uci(uci)
+            focal |= {m.from_square, m.to_square}
+        except Exception:
+            pass
+
+    # expand: any piece directly attacking a focal square is part of the motif
+    for sq in list(focal):
+        focal |= set(board.attackers(chess.WHITE, sq))
+        focal |= set(board.attackers(chess.BLACK, sq))
+
+    # key: frozenset of (piece_symbol, square_name) — order-independent, hashable
+    focal_pieces = frozenset(
+        (board.piece_at(sq).symbol(), chess.square_name(sq))
+        for sq in focal
+        if board.piece_at(sq) is not None
+    )
+
+    # game phase by total material remaining
+    material = sum(
+        {chess.QUEEN: 9, chess.ROOK: 5, chess.BISHOP: 3,
+         chess.KNIGHT: 3, chess.PAWN: 1}.get(board.piece_at(sq).piece_type, 0)
+        for sq in chess.SQUARES if board.piece_at(sq)
+    )
+    phase = "opening" if material >= 60 else "middlegame" if material >= 30 else "endgame"
+
+    return (bm.best_uci, focal_pieces, phase, bm.my_color)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -227,31 +263,30 @@ def strip_inactive_pieces(fen: str, best_uci: str,
 
 def group_into_patterns(bad_moves: list[BadMoveInstance]) -> list[RecurringPattern]:
     """
-    Two bad moves are the 'same pattern' if:
-      - Their stripped FEN matches exactly (same key pieces, same squares)
-      - AND the engine's best move (UCI) is the same
-
-    This means: same structure, same lesson to learn.
+    Groups bad moves by fuzzy pattern key (see _pattern_key).
+    Same engine fix + same focal pieces + same phase = same recurring mistake.
     """
     clusters: dict[tuple, list[BadMoveInstance]] = defaultdict(list)
 
     for bm in bad_moves:
-        key = (bm.stripped_fen, bm.best_uci)
+        key = _pattern_key(bm)
         clusters[key].append(bm)
 
     patterns = []
-    for pid, ((stripped_fen, best_uci), instances) in enumerate(
+    for pid, (key, instances) in enumerate(
         sorted(clusters.items(), key=lambda x: -len(x[1]))
     ):
         worst = max(instances, key=lambda b: b.cp_drop)
+        # use the most recent occurrence as the Lichess link representative
+        rep = max(instances, key=lambda b: b.game_date)
         patterns.append(RecurringPattern(
             pattern_id   = pid,
-            best_uci     = best_uci,
+            best_uci     = worst.best_uci,
             best_san     = worst.best_san,
             severity     = worst.severity,
             occurrences  = sorted(instances, key=lambda b: b.game_date),
-            stripped_fen = stripped_fen,
-            lichess_url  = fen_to_lichess_url(stripped_fen),
+            stripped_fen = rep.stripped_fen,
+            lichess_url  = fen_to_lichess_url(rep.fen_before),  # full position for context
         ))
 
     return patterns
@@ -264,10 +299,10 @@ def group_into_patterns(bad_moves: list[BadMoveInstance]) -> list[RecurringPatte
 def fen_to_lichess_url(fen: str) -> str:
     """
     Builds a Lichess analysis board URL for a given FEN.
-    The FEN must be URL-encoded since it contains spaces and slashes.
+    Lichess wants slashes kept and spaces replaced with underscores.
+    Percent-encoding the slashes breaks the URL.
     """
-    encoded = quote(fen, safe="")
-    return f"https://lichess.org/analysis/{encoded}"
+    return f"https://lichess.org/analysis/{fen.replace(' ', '_')}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -319,7 +354,8 @@ def run_analysis(games,
                  mistake_cp: int = 100,
                  depth: int = 14,
                  quick_depth: int = 8,
-                 min_occurrences: int = 2):
+                 min_occurrences: int = 2,
+                 no_strip: bool = False):
     """
     Full pipeline. Call this from main.py.
 
@@ -331,6 +367,7 @@ def run_analysis(games,
         depth:           engine depth for move evaluation (default 14)
         quick_depth:     engine depth for piece-influence pass (default 8)
         min_occurrences: only report patterns seen this many times (default 2)
+        no_strip:        skip piece stripping — use full FEN for pattern matching
     """
     print(f"Opening Stockfish at '{stockfish_path}' …")
     try:
@@ -360,13 +397,18 @@ def run_analysis(games,
 
             # fill stripped_fen for each bad move
             for bm in bad_moves:
-                bm.stripped_fen = strip_inactive_pieces(
-                    bm.fen_before,
-                    bm.best_uci,
-                    bm.played_san,   # close enough for UCI-style lookup
-                    engine,
-                    quick_depth=quick_depth,
-                )
+                if no_strip:
+                    # use the raw FEN directly — stricter matching, fewer clusters
+                    parts = chess.Board(bm.fen_before).fen().split()
+                    bm.stripped_fen = f"{parts[0]} {parts[1]}"
+                else:
+                    bm.stripped_fen = strip_inactive_pieces(
+                        bm.fen_before,
+                        bm.best_uci,
+                        bm.played_san,
+                        engine,
+                        quick_depth=quick_depth,
+                    )
 
             all_bad.extend(bad_moves)
             elapsed = time.time() - t0

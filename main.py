@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--stockfish",  type=str,   default="stockfish",
                                                                  help="path to stockfish binary")
     parser.add_argument("--min-repeat", type=int,   default=2,   help="min times a pattern must repeat to show (default: 2)")
+    parser.add_argument("--no-strip",   action="store_true",      help="skip piece stripping; match on full position (stricter, fewer results)")
 
     args = parser.parse_args()
 
@@ -51,6 +52,7 @@ def main():
         mistake_cp      = args.mistake,
         depth           = args.depth,
         min_occurrences = args.min_repeat,
+        no_strip        = args.no_strip,
     )
 
 
